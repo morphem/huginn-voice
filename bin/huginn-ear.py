@@ -27,9 +27,11 @@ sent once the server says ready.
 
 Unless HUGINN_SAVE is "off", ffmpeg also writes the whole session as ONE continuous recording (Opus,
 real pauses kept). After "done", a detached process (`--upload FILE`) sends it to POST
-/api/transcribe with scope=prompts: Huginn transcribes it the way it transcribes any thought and
-files it in the 'prompts' space, which the cosmos hides by default. This process does not wait for
-it, so the prompt is never delayed. A file that fails to upload stays in ~/.cache/huginn-voice/.
+/api/transcribe with scope=prompts alongside the assembled chunk finals transcript (sidecar
+`FILE.json`): Huginn ≥ 2.2.0 archives the audio and commits the prompt immediately (HTTP 200)
+without decoding the audio a second time, while older servers or failed/unfinalized sessions fall
+back cleanly to full-file transcription. This process does not wait for it, so the prompt is never
+delayed. A file that fails to upload stays in ~/.cache/huginn-voice/.
 Stdlib only, so the file runs anywhere that has python3 and ffmpeg.
 """
 
@@ -190,20 +192,59 @@ def ffmpeg_cmd(device: str, input_file: str = None, save_path: str = None) -> li
 
 # --- the recording, kept as a thought -----------------------------------------------------------
 
-def upload(path: str, url: str, key: str, device: str) -> int:
-    """Send one saved session to Huginn as a thought in the 'prompts' space. Deletes the file once
-    the server has it; keeps it (and says why in upload.log) when it does not."""
+def _multipart(fields: dict, filename: str, audio: bytes) -> tuple:
+    """Build a multipart/form-data payload (stdlib only) with optional text fields + audio file."""
     boundary = "----huginn" + uuid.uuid4().hex
+    chunks = []
+    for k, v in fields.items():
+        if v is None or v == "":
+            continue
+        chunks.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+        )
+    chunks.append(
+        (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: audio/webm\r\n\r\n"
+        ).encode("utf-8")
+        + audio
+        + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    )
+    return b"".join(chunks), boundary
+
+
+def _meta_path(path: str) -> str:
+    return path + ".json"
+
+
+def upload(path: str, url: str, key: str, device: str) -> int:
+    """Send one saved session to Huginn as a thought in the 'prompts' space. When a sidecar
+    `<path>.json` exists (cleanly finalized `/api/dictate` transcript), sends `transcript` alongside
+    the audio so Huginn >= 2.2.0 commits immediately without re-decoding on the GPU. Deletes both
+    files once the server has them; keeps them (and logs why in upload.log) when it does not."""
     with open(path, "rb") as f:
         audio = f.read()
-    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{os.path.basename(path)}\"\r\n"
-            f"Content-Type: audio/webm\r\n\r\n").encode() + audio + f"\r\n--{boundary}--\r\n".encode()
+    meta_file = _meta_path(path)
+    fields = {}
+    if os.path.exists(meta_file):
+        try:
+            with open(meta_file, encoding="utf-8") as mf:
+                meta = json.load(mf)
+            if isinstance(meta, dict) and (meta.get("transcript") or "").strip():
+                fields["transcript"] = meta["transcript"].strip()
+                if meta.get("audio_duration_s") is not None:
+                    fields["audio_duration_s"] = str(meta["audio_duration_s"])
+                if meta.get("transcription_s") is not None:
+                    fields["transcription_s"] = str(meta["transcription_s"])
+        except Exception:
+            fields = {}
+    body, boundary = _multipart(fields, os.path.basename(path), audio)
     q = urllib.parse.urlencode({"source": os.environ.get("HUGINN_SOURCE") or "claude-code",
                                "scope": "prompts", "device_label": device})
     req = urllib.request.Request(
         url.rstrip("/") + "/api/transcribe?" + q, data=body, method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "X-API-Key": key,
-                 "Idempotency-Key": os.path.basename(path), "User-Agent": "Huginn-Ear-CLI/0.1"})
+                 "Idempotency-Key": os.path.basename(path), "User-Agent": "Huginn-Ear-CLI/0.2"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             ok = r.status in (200, 202)
@@ -212,6 +253,11 @@ def upload(path: str, url: str, key: str, device: str) -> int:
         ok, why = False, str(exc)
     if ok:
         os.remove(path)
+        if os.path.exists(meta_file):
+            try:
+                os.remove(meta_file)
+            except OSError:
+                pass
         return 0
     try:
         with open(os.path.join(CACHE_DIR, "upload.log"), "a", encoding="utf-8") as log:
@@ -329,6 +375,8 @@ def main(argv=None) -> int:
 
     finalized = threading.Event()
     failed = []
+    finals = {}
+    stream_stats = {"audio_s": 0.0, "decode_ms": 0}
 
     def reader():
         try:
@@ -350,8 +398,15 @@ def main(argv=None) -> int:
                         ready.set()
                     emit({"type": "ready", "model": d.get("model"), "device": d.get("device")})
                 elif d.get("type") in ("partial", "phrase", "final"):
-                    if (d.get("text") or "").strip():
+                    t = (d.get("text") or "").strip()
+                    if t:
                         heard.set()
+                        if d.get("type") == "final":
+                            with lock:
+                                chunk_no = int(d.get("chunk") or (len(finals) + 1))
+                                finals[chunk_no] = t
+                                stream_stats["audio_s"] += float(d.get("audio_s") or 0.0)
+                                stream_stats["decode_ms"] += int(d.get("decode_ms") or 0)
                         emit({k: d[k] for k in ("type", "id", "chunk", "ids", "text", "decode_ms") if k in d})
                 elif d.get("type") == "finalized":
                     finalized.set()
@@ -386,25 +441,48 @@ def main(argv=None) -> int:
         emit({"type": "error", "message": failed[0]})
         keep(save_path, started, heard, failed=True)
         return 1
+    meta = None
+    if finalized.is_set():
+        with lock:
+            assembled = " ".join(finals[k] for k in sorted(finals) if finals[k]).strip()
+            audio_s = stream_stats["audio_s"]
+            decode_ms = stream_stats["decode_ms"]
+        if assembled:
+            elapsed = max(0.0, time.monotonic() - started)
+            meta = {
+                "transcript": assembled,
+                "audio_duration_s": round(audio_s or elapsed, 1),
+                "transcription_s": round(decode_ms / 1000.0, 1),
+            }
     emit({"type": "done"})
-    keep(save_path, started, heard, failed=False)
+    keep(save_path, started, heard, failed=False, meta=meta)
     return 0
 
 
-def keep(path, started, heard, failed: bool) -> None:
+def keep(path, started, heard, failed: bool, meta: dict = None) -> None:
     """Send the saved session on, or drop it. A session in which the server heard words is a prompt.
-    One that failed is sent too, if it is long enough to hold speech: the recording is then the only
-    copy of what was said. A short session with nothing heard (/huginn pressed twice) is dropped."""
+    When `meta` carries the finalized `/api/dictate` transcript, it is stored beside the audio file
+    so `--upload` sends both and Huginn commits immediately without re-decoding. A failed session
+    uploads audio-only so the server decodes the full file. A short session with nothing heard is
+    dropped."""
     if not path or not os.path.exists(path):
         return
     long_enough = time.monotonic() - started >= MIN_SAVE_S
     if heard.is_set() or (failed and long_enough):
+        if meta and not failed and (meta.get("transcript") or "").strip():
+            try:
+                with open(_meta_path(path), "w", encoding="utf-8") as mf:
+                    json.dump(meta, mf, ensure_ascii=False)
+            except OSError:
+                pass
         upload_later(path)
     else:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        for p in (path, _meta_path(path)):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
