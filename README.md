@@ -28,10 +28,12 @@ The microphone opens first, while the client connects, and the band says *listen
 is open: what you say before the server is ready is held and sent, so the first words are not lost.
 
 **Saved as a thought (option `save`, on by default).** The client also records the whole session as
-one continuous file, with your real pauses. After stop it hands the file to a detached upload, so
-nothing waits for it: Huginn transcribes it the way it transcribes any thought and files it in the
-**`prompts`** space, which the cosmos hides by default (switch to it with the *Prompts* chip). A
-session in which nothing was heard is not sent. A file that fails to upload stays in
+one continuous file, with your real pauses. After stop it hands the file (and, on clean finalize,
+the assembled `/api/dictate` finals transcript beside it) to a detached upload, so nothing waits
+for it: Huginn ≥ 2.2.0 archives the audio and commits the prompt immediately in the **`prompts`**
+space without decoding the audio a second time (older servers or failed sessions fall back to
+full-file transcription). The cosmos hides `prompts` by default (switch to it with the *Prompts*
+chip). A session in which nothing was heard is not sent. A file that fails to upload stays in
 `~/.cache/huginn-voice/` (the reason is in `upload.log` there). Set `save` to `off` to keep nothing.
 The live streaming itself still creates no note and no job.
 
