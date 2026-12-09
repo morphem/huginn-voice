@@ -40,6 +40,7 @@ fi
 
 cp package.json "$dest/package.json"
 cp dist/gui-experimental.cjs "$dest/dist/gui-experimental.cjs"
+cp "$src/windows/huginn-win-mic.ps1" "$dest/huginn-win-mic.ps1"
 
 python3 - "$cfg" "$win_home\\.local\\share\\huginn-voice-desktop" "$src" <<'PY'
 import json, sys

@@ -24,13 +24,14 @@ import { Plugin } from "@opencode/plugin/tui"
 
 const STOP_WAIT_MS = 15000
 const DEFAULT_URL = "https://huginn.prawdzik.eu"
-const DEFAULT_MIC = "RDPSource"
+const DEFAULT_MIC = "auto"
+const DEFAULT_PRIORITY = "DJI,Sonos Ace"
 const PARTIAL_CHARS = 48
 const EAR = joinPath(dirname(fileURLToPath(import.meta.url)), "..", "bin", "huginn-ear.py")
 
 type Line =
   | { type: "pid"; pid: number }
-  | { type: "mic" }
+  | { type: "mic"; device?: string; label?: string; tier?: 1 | 2 | 3 }
   | { type: "ready"; model?: string; device?: string }
   | { type: "partial"; text: string }
   | { type: "phrase"; id: number; chunk: number; text: string }
@@ -66,6 +67,8 @@ export default Plugin.define({
     const opt = (k: string) => (typeof options[k] === "string" ? (options[k] as string).trim() : "")
     const [state, setState] = createSignal<State>("off")
     const [partial, setPartial] = createSignal("")
+    const [micLabel, setMicLabel] = createSignal("")
+    const [micTier, setMicTier] = createSignal<1 | 2 | 3>(3)
     const stopKey = opt("key") || "alt+h"
     const theme: any = ctx.theme
 
@@ -86,13 +89,19 @@ export default Plugin.define({
       const s = state()
       if (s === "off") return null
       const p = partial()
+      const mic = micLabel()
+      const micTag = mic ? ` · ${mic}` : ""
       const head =
-        s === "connecting" ? "◌ Huginn: connecting…"
-        : s === "stopping" ? "◌ Huginn: finishing…"
-        : p ? "● Huginn ›" : "● Huginn"
+        s === "connecting" ? `◌ Huginn${micTag}: connecting…`
+        : s === "stopping" ? `◌ Huginn${micTag}: finishing…`
+        : p ? `● Huginn${micTag} ›` : `● Huginn${micTag}`
       const tail = s !== "listening" ? "" : p ? ` ${p.length > PARTIAL_CHARS ? "…" + p.slice(-PARTIAL_CHARS) : p}` : `  ${stopKey} stop · enter send`
       const muted = theme?.text?.muted
-      const on = s === "listening" ? (theme?.text?.feedback?.success?.base ?? muted) : muted
+      const tierColor =
+        micTier() === 1 ? (theme?.text?.feedback?.success?.base ?? "#34d399")
+        : micTier() === 2 ? (theme?.text?.feedback?.info?.base ?? "#60a5fa")
+        : muted
+      const on = s === "listening" ? tierColor : muted
       return (
         <box flexDirection="row">
           <text fg={on}>{head}</text>
@@ -144,12 +153,15 @@ export default Plugin.define({
       const env: Record<string, string> = { ...(process.env as Record<string, string>) }
       env.HUGINN_URL = opt("url") || env.HUGINN_URL || DEFAULT_URL
       env.HUGINN_MIC = opt("mic") || env.HUGINN_MIC || DEFAULT_MIC
+      env.HUGINN_MIC_PRIORITY = opt("mic_priority") || env.HUGINN_MIC_PRIORITY || DEFAULT_PRIORITY
       env.HUGINN_SAVE = opt("save") || env.HUGINN_SAVE || "on"
       if (opt("api_key")) env.HUGINN_API_KEY = opt("api_key")
       const python = opt("python") || "python3"
 
       setState("connecting")
       setPartial("")
+      setMicLabel("")
+      setMicTier(3)
       const child = spawn(python, [EAR], { env, stdio: ["ignore", "pipe", "pipe"] })
       let resolveEnded = () => {}
       const session: Session = {
@@ -194,6 +206,10 @@ export default Plugin.define({
         return
       }
       if (line.type === "mic" || line.type === "ready") {
+        if (line.type === "mic") {
+          if (line.label) setMicLabel(line.label)
+          if (line.tier) setMicTier(line.tier)
+        }
         if (state() === "connecting") setState("listening")
       } else if (line.type === "error") {
         session.failure = line.message

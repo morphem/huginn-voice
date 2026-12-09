@@ -1,16 +1,24 @@
 import { createSignal, untrack } from "solid-js"
-import { Command, ComposerPill, type ComposerPillView, type Plugin } from "@opencode/plugin/gui"
+import { Command, ComposerPill, Style, type ComposerPillTone, type ComposerPillView, type Plugin } from "@opencode/plugin/gui"
 import { Ear } from "./contract"
+import pillCss from "./pill.css?inline"
 import { applyFinal, joinText } from "./text"
 
+const tierTag = (tier: 1 | 2 | 3) =>
+  tier === 1 ? "[Tier 1 · Best]" : tier === 2 ? "[Tier 2 · Good]" : "[Tier 3 · Fallback]"
+
+const tierTone = (tier: 1 | 2 | 3): ComposerPillTone | undefined => (tier === 1 ? "success" : undefined)
+
 /**
- * The window side: a pill above the prompt box and a key start and stop dictation. Phrases go into the composer of the
- * session that was routed when dictation started, as they come; finals replace them when the client ends.
+ * The window side: a color-tiered pill above the prompt box (green = best mic e.g. DJI,
+ * blue = secondary e.g. Sonos Ace, grey = fallback laptop mic) and a hotkey start/stop dictation.
  */
 export const setup: Plugin.Setup = (ctx) => {
   const ear = ctx.main(Ear)
   const options = (ctx.options ?? {}) as Record<string, unknown>
   const key = typeof options.key === "string" && options.key.trim() ? options.key.trim() : "alt+h"
+
+  ctx.add(Style, pillCss)
 
   type Target = ReturnType<typeof ctx.screen.current>
   let target: NonNullable<Target>["composer"] | undefined
@@ -99,23 +107,64 @@ export const setup: Plugin.Setup = (ctx) => {
     }),
   )
 
+  ctx.add(
+    Command,
+    (): Command => ({
+      id: "refresh-mic",
+      title: "Huginn: refresh microphone",
+      description: "Re-scan Windows recording devices and pick the highest-priority microphone (DJI -> Sonos Ace -> Laptop).",
+      group: "Huginn",
+      section: "prompt",
+      keywords: "microphone dji sonos audio refresh",
+      run: () => void ear.refreshMic().catch(() => {}),
+    }),
+  )
 
   ctx.add(ComposerPill, {
     id: "dictate",
     show: (): ComposerPillView => {
-      const current = state()
-      const partial = ear.state()?.partial ?? ""
+      const s = ear.state()
+      const current = s?.state ?? "off"
+      const partial = s?.partial ?? ""
+      const micLabel = s?.micLabel || "Laptop"
+      const micName = s?.micName || micLabel
+      const micTier = s?.micTier ?? 3
+      const tag = tierTag(micTier)
 
-      if (current === "off") return { label: "Huginn", icon: "outline-audio", title: `Dictate (${key})`, run: toggle }
+      if (current === "off") {
+        return {
+          label: `Huginn · ${micLabel}`,
+          icon: "outline-audio",
+          tone: tierTone(micTier),
+          title: `Huginn · ${micName} ${tag} — ${key}`,
+          run: toggle,
+        }
+      }
       if (!mine()) return { label: "Huginn: busy in another window", icon: "outline-audio", tone: "warning" }
-      if (current === "connecting") return { label: "Huginn: connecting…", icon: "outline-wave-audio", tone: "warning", run: toggle }
-      if (current === "stopping") return { label: "Huginn: finishing…", icon: "outline-wave-audio", tone: "warning" }
+      if (current === "connecting") {
+        return {
+          label: `Huginn · ${micLabel}: connecting…`,
+          icon: "outline-wave-audio",
+          tone: "warning",
+          title: `Connecting ${micName} ${tag}`,
+          run: toggle,
+        }
+      }
+      if (current === "stopping") {
+        return {
+          label: `Huginn · ${micLabel}: finishing…`,
+          icon: "outline-wave-audio",
+          tone: "warning",
+        }
+      }
 
       return {
-        label: partial ? `● ${partial.length > 48 ? "…" + partial.slice(-48) : partial}` : "● listening",
+        label: partial
+          ? `● ${micLabel} · ${partial.length > 42 ? "…" + partial.slice(-42) : partial}`
+          : `● ${micLabel} · listening`,
         icon: "outline-wave-audio",
-        tone: "success",
-        title: `Huginn is listening: ${key} or a click stops`,
+        tone: tierTone(micTier),
+        title: `Listening on ${micName} ${tag} — ${key} or click stops`,
         run: toggle,
       }
     },

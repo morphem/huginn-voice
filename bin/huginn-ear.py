@@ -60,6 +60,96 @@ SAVE_BITRATE = "128k"                    # VBR, as huginn.voice: silence collaps
                                          # silent-capture gate (60 kbps) still sees a dead microphone
 MIN_SAVE_S = 2.0                         # a session shorter than this is not worth a thought
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "huginn-voice")
+DEFAULT_MIC_PRIORITY = "DJI,Sonos Ace"
+WIN_POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+WIN_MIC_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "windows", "huginn-win-mic.ps1")
+
+
+def load_env() -> None:
+    """Load KEY=VALUE lines from ~/.config/huginn-voice/env and ~/.huginn-env without overriding env."""
+    home = os.path.expanduser("~")
+    for path in (os.path.join(home, ".config", "huginn-voice", "env"), os.path.join(home, ".huginn-env")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        except OSError:
+            pass
+
+
+def parse_priority(raw: str) -> list:
+    return [t.strip() for t in (raw or "").split(",") if t.strip()]
+
+
+def short_mic_label(name: str, matched_token: str = "") -> str:
+    if matched_token:
+        first = matched_token.strip().split()[0]
+        return first[:12] if len(first) > 12 else first
+    low = (name or "").lower()
+    if any(k in low for k in ("realtek", "intel", "amd", "array", "internal", "built-in", "laptop", "rdpsource", "default")):
+        return "Laptop"
+    clean = " ".join((name or "").split())
+    if not clean:
+        return "Mic"
+    return clean[:11].rstrip() + "…" if len(clean) > 12 else clean
+
+
+def classify_mic(name: str, priority: str = DEFAULT_MIC_PRIORITY) -> dict:
+    """Classify a microphone name into priority tier (1=best/green, 2=good/blue, 3=fallback/grey)."""
+    tokens = parse_priority(priority)
+    low = (name or "").lower()
+    for idx, tok in enumerate(tokens):
+        if tok.lower() in low:
+            return {
+                "name": name or tok,
+                "label": short_mic_label(name, tok),
+                "tier": 1 if idx == 0 else 2,
+            }
+    return {
+        "name": name or "default",
+        "label": short_mic_label(name),
+        "tier": 3,
+    }
+
+
+def _win_path(linux_path: str) -> str:
+    try:
+        out = subprocess.check_output(["wslpath", "-w", os.path.abspath(linux_path)], text=True, timeout=3)
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def _can_use_win_mic() -> bool:
+    return os.path.exists(WIN_POWERSHELL) and os.path.exists(WIN_MIC_SCRIPT)
+
+
+def _start_opus_saver(save_path: str):
+    if not save_path:
+        return None
+    try:
+        return subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+             "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
+             "-c:a", "libopus", "-b:a", SAVE_BITRATE, "-y", save_path],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+
+def _read_exact(stream, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        part = stream.read(size - len(buf))
+        if not part:
+            break
+        buf.extend(part)
+    return bytes(buf)
 
 
 def emit(obj: dict) -> None:
@@ -278,10 +368,15 @@ def upload_later(path: str) -> None:
 
 
 def main(argv=None) -> int:
+    load_env()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--url", default=os.environ.get("HUGINN_URL") or "https://huginn.prawdzik.eu")
     ap.add_argument("--device", default=os.environ.get("HUGINN_MIC") or "default",
-                    help="pulse source; under WSL2 the Windows microphone is RDPSource")
+                    help="pulse source, 'auto' for Windows priority picker under WSL, or display name with --pcm-stdin")
+    ap.add_argument("--priority", default=os.environ.get("HUGINN_MIC_PRIORITY") or DEFAULT_MIC_PRIORITY,
+                    help="comma-separated microphone priority prefixes (default: DJI,Sonos Ace)")
+    ap.add_argument("--pcm-stdin", action="store_true",
+                    help="read raw 16 kHz mono s16le PCM from stdin instead of opening PulseAudio")
     ap.add_argument("--input", help="stream this audio file instead of the microphone (testing)")
     ap.add_argument("--upload", metavar="FILE", help="send a saved session to Huginn and exit (internal)")
     args = ap.parse_args(argv)
@@ -307,22 +402,90 @@ def main(argv=None) -> int:
         except OSError:
             save_path = None
 
-    # The microphone first: it takes ~0.7 s to open, and the server answers while it does.
-    try:
-        mic = subprocess.Popen(ffmpeg_cmd(args.device, args.input, save_path),
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except FileNotFoundError:
-        emit({"type": "error", "message": "ffmpeg is not installed"})
-        return 1
+    active_device = [args.device]
+    mic = None
+    saver = None
+    win_mic_mode = False
+    pcm_stream = None
+
+    # Open the audio source first (before WebSocket ready so opening words are held in memory).
+    if args.pcm_stdin:
+        pcm_stream = sys.stdin.buffer
+        saver = _start_opus_saver(save_path)
+    elif not args.input and args.device.strip().lower() == "auto" and _can_use_win_mic():
+        win_ps1 = _win_path(WIN_MIC_SCRIPT)
+        if win_ps1:
+            try:
+                mic = subprocess.Popen(
+                    [WIN_POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                     "-File", win_ps1, "-CapturePriority", args.priority],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                pcm_stream = mic.stdout
+                win_mic_mode = True
+                saver = _start_opus_saver(save_path)
+            except OSError:
+                mic = None
+    if pcm_stream is None:
+        pulse_dev = "RDPSource" if args.device.strip().lower() == "auto" else args.device
+        active_device[0] = pulse_dev
+        try:
+            mic = subprocess.Popen(ffmpeg_cmd(pulse_dev, args.input, save_path),
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            pcm_stream = mic.stdout
+        except FileNotFoundError:
+            emit({"type": "error", "message": "ffmpeg is not installed"})
+            return 1
     started = time.monotonic()
 
+    win_err_lines = []
+    if win_mic_mode and mic is not None and mic.stderr is not None:
+        def _read_win_err():
+            for raw in mic.stderr:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if ev.get("type") == "started" and ev.get("name"):
+                        active_device[0] = str(ev["name"])
+                        os.environ["HUGINN_MIC"] = active_device[0]
+                    elif ev.get("type") == "error" and ev.get("message"):
+                        win_err_lines.append(str(ev["message"]))
+                except ValueError:
+                    win_err_lines.append(line)
+        threading.Thread(target=_read_win_err, daemon=True).start()
+
     def stop_mic():
-        if mic.poll() is None:
-            mic.send_signal(signal.SIGINT)     # SIGINT, so ffmpeg writes the end of the saved file
-        try:
-            mic.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            mic.kill()
+        if win_mic_mode and mic is not None:
+            try:
+                if mic.stdin:
+                    mic.stdin.write(b"STOP\n")
+                    mic.stdin.flush()
+                    mic.stdin.close()
+            except OSError:
+                pass
+            try:
+                mic.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                mic.kill()
+        elif mic is not None:
+            if mic.poll() is None:
+                mic.send_signal(signal.SIGINT)     # SIGINT, so ffmpeg writes the end of the saved file
+            try:
+                mic.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                mic.kill()
+        if saver is not None:
+            try:
+                if saver.stdin:
+                    saver.stdin.close()
+            except OSError:
+                pass
+            try:
+                saver.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                saver.kill()
 
     ws_box = []
     held = []                                  # audio read before the server was ready
@@ -334,19 +497,28 @@ def main(argv=None) -> int:
     def pump():
         first = True
         while not stopping.is_set():
-            chunk = mic.stdout.read(CHUNK_BYTES)
+            chunk = _read_exact(pcm_stream, CHUNK_BYTES)
             if not chunk:
-                if args.input:
-                    stopping.set()             # the file ended: flush and finish like a stop
+                if args.input or args.pcm_stdin:
+                    stopping.set()             # EOF: flush and finalize cleanly
                     return
                 if not stopping.is_set():
-                    err = (mic.stderr.read() or b"").decode(errors="replace").strip()
-                    failed.append(f"the microphone stopped: {err or 'ffmpeg exited'}")
+                    if win_mic_mode:
+                        err = "; ".join(win_err_lines[-2:]) or "Windows microphone stopped"
+                    else:
+                        err = (mic.stderr.read() or b"").decode(errors="replace").strip() if mic and mic.stderr else ""
+                    failed.append(f"the microphone stopped: {err or 'capture exited'}")
                     stopping.set()
                 return
+            if saver is not None and saver.stdin is not None:
+                try:
+                    saver.stdin.write(chunk)
+                except OSError:
+                    pass
             if first:
                 first = False
-                emit({"type": "mic"})
+                info = classify_mic(active_device[0], args.priority)
+                emit({"type": "mic", "device": info["name"], "label": info["label"], "tier": info["tier"]})
             with lock:
                 if not ready.is_set() or failed:
                     held.append(chunk)

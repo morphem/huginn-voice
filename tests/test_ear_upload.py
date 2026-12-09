@@ -132,6 +132,23 @@ class EarUploadTests(unittest.TestCase):
             finally:
                 ear.upload_later = orig_upload_later
 
+    def test_classify_mic_tiers_and_labels(self):
+        dji = ear.classify_mic("Microphone (DJI MIC MINI)")
+        self.assertEqual(dji["tier"], 1)
+        self.assertEqual(dji["label"], "DJI")
+
+        sonos = ear.classify_mic("Headset (Sonos Ace Hands-Free A")
+        self.assertEqual(sonos["tier"], 2)
+        self.assertEqual(sonos["label"], "Sonos")
+
+        laptop = ear.classify_mic("Microphone Array (2- Realtek(R)")
+        self.assertEqual(laptop["tier"], 3)
+        self.assertEqual(laptop["label"], "Laptop")
+
+        custom = ear.classify_mic("Shure MV7 USB", priority="Shure,DJI")
+        self.assertEqual(custom["tier"], 1)
+        self.assertEqual(custom["label"], "Shure")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,14 +20,16 @@ Read it before you change `desktop/` or `scripts/install-desktop.sh`.
 
 ```
 OpenCode Desktop (Windows, Electron)
- ├─ window (setup)   pill, commands, writes into the composer
+ ├─ window (setup)   color-tiered pill (green=DJI, blue=Sonos Ace, grey=Laptop), commands, composer writes
  │     composer.insert(phrase) · composer.setText(finals)
- └─ main process     Ipc "huginn-voice.ear" (state: off/connecting/listening/stopping, partial)
-       │  spawn wsl.exe --exec bash -s   (script on stdin)
+ └─ main process     Ipc "huginn-voice.ear" (state, partial, micLabel, micName, micTier)
+       ├─ warm windows/huginn-win-mic.ps1 (-Serve, WinMM waveIn)
+       │     watches Windows mics every 2.5 s; captures highest-priority mic without changing Windows default
+       │     streams 16 kHz mono s16le PCM -> stdin
        ▼
-WSL: python3 bin/huginn-ear.py  ──wss──▶  Huginn /api/dictate (GPU, large-v3)
+WSL: python3 bin/huginn-ear.py --pcm-stdin  ──wss──▶  Huginn /api/dictate (GPU, large-v3)
        stdout: JSON lines pid / mic / ready / partial / phrase / final / done / error
-       stop:   wsl.exe --exec kill -INT <pid>
+       stop:   STOP to WinMM helper + EOF on stdin (falls back to WSL RDPSource if PowerShell helper unavailable)
 ```
 
 Files:
