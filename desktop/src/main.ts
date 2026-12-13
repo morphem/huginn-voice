@@ -32,6 +32,7 @@ type Run = {
   child: ChildProcess
   directPcm: boolean
   stopping: boolean
+  draining: boolean
   pid?: number
   failure: string
   ended: Promise<void>
@@ -63,6 +64,7 @@ export const main: Plugin.MainSetup = (ctx) => {
   let winMic: ChildProcess | undefined
   let winMicReady = false
   let winMicRestarts = 0
+  let onWinMicStopped: (() => void) | undefined
   let cleanedUp = false
 
   const set = (patch: Partial<EarState>) => {
@@ -116,7 +118,7 @@ export const main: Plugin.MainSetup = (ctx) => {
 
     child.stdout?.on("data", (chunk: Buffer) => {
       const current = run
-      if (!current || !current.directPcm || current.stopping) return
+      if (!current || !current.directPcm || (current.stopping && !current.draining)) return
       if (current.child.stdin && !current.child.stdin.destroyed && current.child.stdin.writable) {
         try {
           current.child.stdin.write(chunk)
@@ -150,6 +152,10 @@ export const main: Plugin.MainSetup = (ctx) => {
         } else if (ev.type === "started") {
           const info = classifyMicName(ev.name, priority)
           set({ micLabel: info.label, micName: info.name, micTier: info.tier })
+        } else if (ev.type === "stopped") {
+          const cb = onWinMicStopped
+          onWinMicStopped = undefined
+          cb?.()
         } else if (ev.type === "error") {
           const current = run
           if (current && current.directPcm) {
@@ -292,6 +298,7 @@ export const main: Plugin.MainSetup = (ctx) => {
       child,
       directPcm: useDirect,
       stopping: false,
+      draining: false,
       failure: "",
       ended: new Promise<void>((resolve) => (resolveEnded = resolve)),
     }
@@ -365,11 +372,24 @@ export const main: Plugin.MainSetup = (ctx) => {
     set({ state: "stopping", partial: "" })
 
     if (current.directPcm) {
+      current.draining = true
+      const drained = new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          onWinMicStopped = undefined
+          resolve()
+        }, 600)
+        onWinMicStopped = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+      })
       try {
         winMic?.stdin?.write("STOP\n")
       } catch {
-        /* ignored */
+        onWinMicStopped?.()
       }
+      await drained
+      current.draining = false
       try {
         current.child.stdin?.end()
       } catch {

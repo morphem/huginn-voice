@@ -546,6 +546,7 @@ def main(argv=None) -> int:
     ws_box.append(ws)
 
     finalized = threading.Event()
+    finalized_complete = [True]
     failed = []
     finals = {}
     stream_stats = {"audio_s": 0.0, "decode_ms": 0}
@@ -581,6 +582,8 @@ def main(argv=None) -> int:
                                 stream_stats["decode_ms"] += int(d.get("decode_ms") or 0)
                         emit({k: d[k] for k in ("type", "id", "chunk", "ids", "text", "decode_ms") if k in d})
                 elif d.get("type") == "finalized":
+                    if d.get("complete") is False or int(d.get("failed_chunks") or 0) > 0:
+                        finalized_complete[0] = False
                     finalized.set()
                 elif d.get("type") == "error":
                     failed.append(d.get("message") or "the ear reported an error")
@@ -614,7 +617,7 @@ def main(argv=None) -> int:
         keep(save_path, started, heard, failed=True)
         return 1
     meta = None
-    if finalized.is_set():
+    if finalized.is_set() and finalized_complete[0]:
         with lock:
             assembled = " ".join(finals[k] for k in sorted(finals) if finals[k]).strip()
             audio_s = stream_stats["audio_s"]

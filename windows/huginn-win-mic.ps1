@@ -124,21 +124,51 @@ public sealed class HuginnWinMic : IDisposable {
         return list;
     }
 
-    public static DeviceInfo PickByPriority(List<DeviceInfo> devices, string priorityCsv) {
-        if (devices == null || devices.Count == 0) return null;
+    public static List<DeviceInfo> OrderByPriority(List<DeviceInfo> devices, string priorityCsv) {
+        var ordered = new List<DeviceInfo>();
+        if (devices == null || devices.Count == 0) return ordered;
+        var seen = new HashSet<int>();
         if (!string.IsNullOrWhiteSpace(priorityCsv)) {
             string[] tokens = priorityCsv.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string raw in tokens) {
                 string needle = raw.Trim();
                 if (needle.Length == 0) continue;
                 foreach (var d in devices) {
-                    if (d.Name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) {
-                        return d;
+                    if (!seen.Contains(d.Id) && d.Name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) {
+                        ordered.Add(d);
+                        seen.Add(d.Id);
                     }
                 }
             }
         }
-        return devices[0];
+        foreach (var d in devices) {
+            if (!seen.Contains(d.Id)) {
+                ordered.Add(d);
+                seen.Add(d.Id);
+            }
+        }
+        return ordered;
+    }
+
+    public static DeviceInfo PickByPriority(List<DeviceInfo> devices, string priorityCsv) {
+        var ordered = OrderByPriority(devices, priorityCsv);
+        return ordered.Count > 0 ? ordered[0] : null;
+    }
+
+    public DeviceInfo StartCaptureByPriority(string priorityCsv) {
+        var devices = ListDevices();
+        var candidates = OrderByPriority(devices, priorityCsv);
+        if (candidates.Count == 0) throw new InvalidOperationException("No Windows recording devices found");
+        Exception lastEx = null;
+        foreach (var cand in candidates) {
+            try {
+                string opened = StartCapture(cand.Id);
+                return new DeviceInfo { Id = cand.Id, Name = opened };
+            } catch (Exception ex) {
+                lastEx = ex;
+            }
+        }
+        throw lastEx ?? new InvalidOperationException("No Windows recording device could be opened");
     }
 
     private static string JsonEscape(string s) {
@@ -268,7 +298,6 @@ public sealed class HuginnWinMic : IDisposable {
         var stdout = _stdout;
         try {
             foreach (int idx in q.GetConsumingEnumerable()) {
-                if (!_recording) break;
                 IntPtr ptr = _hdrPtrs[idx];
                 var hdr = (WAVEHDR)Marshal.PtrToStructure(ptr, typeof(WAVEHDR));
                 int bytes = (int)hdr.dwBytesRecorded;
@@ -292,14 +321,18 @@ public sealed class HuginnWinMic : IDisposable {
     }
 
     private void StopCaptureInternal() {
+        // Mark stopping so WriterLoop stops re-queuing buffers, then call waveInStop/waveInReset
+        // BEFORE closing _readyQueue so WinMM returns the final in-progress partial buffer to
+        // OnWaveIn -> WriterLoop -> stdout before capture tears down.
         _recording = false;
-        var q = _readyQueue;
-        if (q != null) {
-            try { q.CompleteAdding(); } catch { }
-        }
         if (_hWaveIn != IntPtr.Zero) {
             try { waveInStop(_hWaveIn); } catch { }
             try { waveInReset(_hWaveIn); } catch { }
+            Thread.Sleep(60);
+        }
+        var q = _readyQueue;
+        if (q != null) {
+            try { q.CompleteAdding(); } catch { }
         }
         if (_writerThread != null && _writerThread != Thread.CurrentThread) {
             try { _writerThread.Join(1000); } catch { }
@@ -369,26 +402,11 @@ public sealed class HuginnWinMic : IDisposable {
                     EmitErr("{\"type\":\"stopped\"}");
                 } else if (cmd.StartsWith("START_PRIORITY", StringComparison.OrdinalIgnoreCase)) {
                     string csv = cmd.Length > 14 ? cmd.Substring(14).Trim() : "";
-                    var devs = ListDevices();
-                    var picked = PickByPriority(devs, csv);
-                    if (picked == null) {
-                        EmitErr("{\"type\":\"error\",\"message\":\"No Windows recording devices found\"}");
-                    } else {
-                        try {
-                            string name = StartCapture(picked.Id);
-                            EmitErr("{\"type\":\"started\",\"id\":" + picked.Id + ",\"name\":\"" + JsonEscape(name) + "\"}");
-                        } catch (Exception firstEx) {
-                            if (picked.Id != 0 && devs.Count > 0) {
-                                try {
-                                    string name = StartCapture(0);
-                                    EmitErr("{\"type\":\"started\",\"id\":0,\"name\":\"" + JsonEscape(name) + "\"}");
-                                } catch (Exception fbEx) {
-                                    EmitErr("{\"type\":\"error\",\"message\":\"" + JsonEscape(fbEx.Message) + "\"}");
-                                }
-                            } else {
-                                EmitErr("{\"type\":\"error\",\"message\":\"" + JsonEscape(firstEx.Message) + "\"}");
-                            }
-                        }
+                    try {
+                        var opened = StartCaptureByPriority(csv);
+                        EmitErr("{\"type\":\"started\",\"id\":" + opened.Id + ",\"name\":\"" + JsonEscape(opened.Name) + "\"}");
+                    } catch (Exception ex) {
+                        EmitErr("{\"type\":\"error\",\"message\":\"" + JsonEscape(ex.Message) + "\"}");
                     }
                 } else if (cmd.StartsWith("START", StringComparison.OrdinalIgnoreCase)) {
                     int id = 0;
@@ -409,33 +427,18 @@ public sealed class HuginnWinMic : IDisposable {
     }
 
     public void CaptureUntilEof(int deviceId, string priorityCsv) {
-        var devices = ListDevices();
-        if (devices.Count == 0) {
-            EmitErr("{\"type\":\"error\",\"message\":\"No Windows recording devices found\"}");
-            return;
-        }
-        DeviceInfo chosen;
-        if (deviceId >= 0 && deviceId < devices.Count) {
-            chosen = devices[deviceId];
-        } else {
-            chosen = PickByPriority(devices, priorityCsv);
-        }
         try {
-            string name = StartCapture(chosen.Id);
-            EmitErr("{\"type\":\"started\",\"id\":" + chosen.Id + ",\"name\":\"" + JsonEscape(name) + "\"}");
-        } catch (Exception firstEx) {
-            if (chosen.Id != 0 && devices.Count > 0) {
-                try {
-                    string name = StartCapture(0);
-                    EmitErr("{\"type\":\"started\",\"id\":0,\"name\":\"" + JsonEscape(name) + "\"}");
-                } catch (Exception fbEx) {
-                    EmitErr("{\"type\":\"error\",\"message\":\"" + JsonEscape(fbEx.Message) + "\"}");
-                    return;
-                }
+            DeviceInfo opened;
+            if (deviceId >= 0) {
+                string name = StartCapture(deviceId);
+                opened = new DeviceInfo { Id = deviceId, Name = name };
             } else {
-                EmitErr("{\"type\":\"error\",\"message\":\"" + JsonEscape(firstEx.Message) + "\"}");
-                return;
+                opened = StartCaptureByPriority(priorityCsv);
             }
+            EmitErr("{\"type\":\"started\",\"id\":" + opened.Id + ",\"name\":\"" + JsonEscape(opened.Name) + "\"}");
+        } catch (Exception ex) {
+            EmitErr("{\"type\":\"error\",\"message\":\"" + JsonEscape(ex.Message) + "\"}");
+            return;
         }
         try {
             // Stop as soon as stdin closes (caller drops pipe) or sends a line.
