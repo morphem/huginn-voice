@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { applyFinal, joinText, shellQuote } from "../src/text"
+import { applyFinal, joinText, shellQuote } from "../gui/text"
 
 describe("box arithmetic", () => {
   test("joins with one space", () => {

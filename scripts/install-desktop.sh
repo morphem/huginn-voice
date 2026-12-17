@@ -1,14 +1,14 @@
 #!/bin/sh
-# Install (or update) the OpenCode Desktop side of huginn-voice on Windows, from WSL.
+# Install (or update) the OpenCode Desktop (Rune) side of huginn-voice on Windows, from WSL.
 #
 #   sh scripts/install-desktop.sh            from a clone in WSL
 #
 # OpenCode Desktop loads GUI plugins from its own Windows server, which reads only the Windows
-# %USERPROFILE%\.config\opencode\opencode.json. So the script builds desktop/ here, copies the bundle to
-# %USERPROFILE%\.local\share\huginn-voice-desktop, and lists that folder in the Windows config. The plugin's
-# main process then runs bin/huginn-ear.py from this clone in WSL through wsl.exe.
+# %USERPROFILE%\.config\opencode\opencode.json. So this script copies the plugin.toml + CommonJS
+# sources and Windows mic helper to %USERPROFILE%\.local\share\huginn-voice-desktop and lists that
+# folder in the Windows config. No build step is required.
 #
-# Needs bun (or node and npm) in WSL, and the key in ~/.config/huginn-voice/env or ~/.huginn-env.
+# Needs the key in ~/.config/huginn-voice/env or ~/.huginn-env.
 set -e
 src=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -19,27 +19,21 @@ home=$(wslpath "$win_home")
 dest="$home/.local/share/huginn-voice-desktop"
 cfg="$home/.config/opencode/opencode.json"
 
-cd "$src/desktop"
-if command -v bun >/dev/null 2>&1; then
-  bun install --silent
-  bun run build
-else
-  npm install --silent
-  npm run build
-fi
+mkdir -p "$dest/gui/icons" "$(dirname "$cfg")"
 
-mkdir -p "$dest/dist" "$(dirname "$cfg")"
-
-# The Windows server stops watching plugin files when it is idle, and then a new bundle is not seen.
-# A request to it loads the plugins again and starts the watchers, so the copy below reloads the plugin.
-cli=$(ls -d "$home"/AppData/Roaming/ai.opencode.desktop/cli/*/opencode-cli.exe 2>/dev/null | sort -V | tail -1)
+# Wake the Windows server so file watchers pick up updated plugin files.
+cli=$(ls -d "$home"/AppData/Roaming/rune-opencode.stable/cli/*/opencode-cli.exe \
+            "$home"/AppData/Roaming/ai.opencode.desktop/cli/*/opencode-cli.exe 2>/dev/null | sort -V | tail -1)
 if [ -n "$cli" ]; then
   (cd /mnt/c && timeout 60 "$cli" api get /api/plugin >/dev/null 2>&1) || true
-  sleep 2
+  sleep 1
 fi
 
-cp package.json "$dest/package.json"
-cp dist/gui-experimental.cjs "$dest/dist/gui-experimental.cjs"
+rm -rf "$dest/dist"
+cp "$src/desktop/package.json" "$dest/package.json"
+cp "$src/desktop/gui/plugin.toml" "$dest/gui/plugin.toml"
+cp "$src/desktop/gui/"*.js "$dest/gui/"
+cp "$src/desktop/gui/icons/"*.svg "$dest/gui/icons/"
 cp "$src/windows/huginn-win-mic.ps1" "$dest/huginn-win-mic.ps1"
 
 python3 - "$cfg" "$win_home\\.local\\share\\huginn-voice-desktop" "$src" <<'PY'
@@ -61,6 +55,7 @@ for p in cfg.get("plugins", []):
     keep.append(p)
 opts = opts or {}
 opts.setdefault("ear", clone + "/bin/huginn-ear.py")
+opts["win_mic_script"] = entry + "\\huginn-win-mic.ps1"
 keep.append({"package": entry, "options": opts})
 cfg["plugins"] = keep
 with open(path, "w") as f:
@@ -69,4 +64,4 @@ with open(path, "w") as f:
 print(f"{path}: huginn-voice -> {entry}")
 PY
 
-echo "Done. OpenCode Desktop reloads the plugin by itself; if the Huginn pill does not show above the prompt, restart the app."
+echo "Done. Open Settings > Extensions > Plugins in OpenCode Desktop to approve/enable Huginn Voice if prompted."

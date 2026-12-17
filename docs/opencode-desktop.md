@@ -1,7 +1,7 @@
 # OpenCode Desktop integration: notes, findings, and backlog
 
-Written 2026-11-23. Versions at the time: OpenCode Desktop 2.3.0 on Windows, OpenCode CLI 2.3.0 in WSL
-(Ubuntu), `@opencode/plugin` 2.2.7 for the build.
+Written 2026-11-23. Updated 2026-12-17 for OpenCode Desktop 2.6.0+ (Rune Psychoscript `desktop/gui/plugin.toml`,
+contract 1.20).
 
 This file records how the `desktop/` plugin was made, what works, what did not work, and what is open.
 Read it before you change `desktop/` or `scripts/install-desktop.sh`.
@@ -19,30 +19,31 @@ Read it before you change `desktop/` or `scripts/install-desktop.sh`.
 ## 2. How it works
 
 ```
-OpenCode Desktop (Windows, Electron)
- ├─ window (setup)   color-tiered pill (green=DJI, blue=Sonos Ace, grey=Laptop), commands, composer writes
- │     composer.insert(phrase) · composer.setText(finals)
- └─ main process     Ipc "huginn-voice.ear" (state, partial, micLabel, micName, micTier)
-       ├─ warm windows/huginn-win-mic.ps1 (-Serve, WinMM waveIn)
+OpenCode Desktop (Windows, Rune Psychoscript)
+ ├─ window (init.js)  color-tiered ComposerPill (green=DJI, blue=Sonos Ace, grey=Laptop), commands, Composer writes
+ │     Composer.InsertText(phrase) · Composer.SetText(finals)
+ └─ app (app.js)      Contracts.Provide("huginn-voice", ...) (state, partial, micLabel, micName, micTier)
+       ├─ warm windows/huginn-win-mic.ps1 (-Serve, WinMM waveIn + DICTATE_START/DICTATE_STOP)
        │     watches Windows mics every 2.5 s; captures highest-priority mic without changing Windows default
-       │     streams 16 kHz mono s16le PCM -> stdin
+       │     spawns WSL python3 bin/huginn-ear.py --pcm-stdin directly and streams 16 kHz mono s16le PCM -> stdin
        ▼
 WSL: python3 bin/huginn-ear.py --pcm-stdin  ──wss──▶  Huginn /api/dictate (GPU, large-v3)
-       stdout: JSON lines pid / mic / ready / partial / phrase / final / done / error
-       stop:   STOP to WinMM helper + EOF on stdin (falls back to WSL RDPSource if PowerShell helper unavailable)
+       stdout: JSON lines pid / mic / ready / partial / phrase / final / done / error (BOM-less UTF-8)
+       stop:   DICTATE_STOP to WinMM helper -> buffer drain + EOF on stdin (falls back to WSL RDPSource if unavailable)
 ```
 
 Files:
 
 | File | Role |
 |---|---|
-| `desktop/src/gui.tsx` | `Plugin.define({ os: ["windows"], setup, main })` |
-| `desktop/src/main.ts` | Electron main process: runs the ear in WSL, holds the state, emits `phrase`, `final`, `done` |
-| `desktop/src/window.tsx` | Window: the pill, the `dictate` command (alt+h, `/huginn`), composer writes |
-| `desktop/src/contract.ts` | The `Ipc` contract between main and the windows |
-| `desktop/src/text.ts` | Box arithmetic, the same as `opencode2/tui.tsx` (keep the two copies in step) |
-| `desktop/test/text.test.ts` | Tests for the box arithmetic (`bun test`) |
-| `scripts/install-desktop.sh` | Builds `desktop/` and installs it into the Windows config |
+| `desktop/gui/plugin.toml` | Rune Psychoscript manifest (`id = "huginn-voice"`, `contract = "1.20"`, `os = ["windows"]`, `capabilities = ["process"]`) |
+| `desktop/gui/app.js` | App half (`plugin.defineApp`): supervises `huginn-win-mic.ps1 -Serve`, manages dictation, shares state via `Contracts.Provide` |
+| `desktop/gui/init.js` | Window half (`plugin.defineWindow`): `ComposerPill`, `dictate` (`alt+h`, `/huginn`), `refresh-mic`, `Composer` writes |
+| `desktop/gui/mic.js` | Pure CommonJS microphone priority and tier classification (`DJI` -> `Sonos Ace` -> `Laptop`) |
+| `desktop/gui/text.js` | Pure CommonJS prompt box arithmetic (`applyFinal`, `joinText`, `shellQuote`) |
+| `desktop/gui/icons/{mic,wave}.svg` | Custom `currentColor` icons for idle and recording pill states |
+| `desktop/test/*.test.ts` | Unit tests for `mic.js` and `text.js` (`bun test`) |
+| `scripts/install-desktop.sh` | Copies `package.json`, `gui/`, and `huginn-win-mic.ps1` to Windows and verifies `active:gui=True` |
 
 ## 3. Facts that shaped the design
 

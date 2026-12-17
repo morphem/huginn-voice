@@ -1,0 +1,9 @@
+id = "huginn-voice"
+name = "Huginn Voice"
+version = "0.10.0"
+contract = "1.20"
+description = "Dictate into the OpenCode Desktop prompt box, transcribed by your own Huginn server."
+entry = "init.js"
+app = "app.js"
+os = ["windows"]
+capabilities = ["process"]

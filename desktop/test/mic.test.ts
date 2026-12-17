@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { classifyMicName, selectMic } from "../src/mic"
+import { classifyMicName, selectMic } from "../gui/mic"
 
 describe("microphone priority selection", () => {
   const laptop = { id: 0, name: "Microphone Array (2- Realtek(R)" }

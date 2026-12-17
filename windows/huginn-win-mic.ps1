@@ -12,6 +12,7 @@ $csharp = @'
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -99,6 +100,12 @@ public sealed class HuginnWinMic : IDisposable {
     }
 
     private readonly object _stateLock = new object();
+    private readonly object _earLock = new object();
+    private readonly object _outLock = new object();
+    private readonly object _errLock = new object();
+    private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+    private StreamWriter _utf8Out;
+    private StreamWriter _utf8Err;
     private IntPtr _hWaveIn = IntPtr.Zero;
     private WaveInProc _callback;
     private byte[][] _buffers;
@@ -108,6 +115,9 @@ public sealed class HuginnWinMic : IDisposable {
     private Thread _writerThread;
     private volatile bool _recording;
     private Stream _stdout;
+    private ManualResetEventSlim _pcmOutReady;
+    private Process _earProc;
+    private volatile bool _earStopping;
 
     public static List<DeviceInfo> ListDevices() {
         var list = new List<DeviceInfo>();
@@ -156,13 +166,17 @@ public sealed class HuginnWinMic : IDisposable {
     }
 
     public DeviceInfo StartCaptureByPriority(string priorityCsv) {
+        return StartCaptureByPriority(priorityCsv, false);
+    }
+
+    public DeviceInfo StartCaptureByPriority(string priorityCsv, bool deferOutput) {
         var devices = ListDevices();
         var candidates = OrderByPriority(devices, priorityCsv);
         if (candidates.Count == 0) throw new InvalidOperationException("No Windows recording devices found");
         Exception lastEx = null;
         foreach (var cand in candidates) {
             try {
-                string opened = StartCapture(cand.Id);
+                string opened = StartCapture(cand.Id, deferOutput);
                 return new DeviceInfo { Id = cand.Id, Name = opened };
             } catch (Exception ex) {
                 lastEx = ex;
@@ -190,6 +204,32 @@ public sealed class HuginnWinMic : IDisposable {
         return sb.ToString();
     }
 
+    private static string QuoteWinArg(string arg) {
+        if (arg == null) return "\"\"";
+        if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '"', '\n', '\r' }) < 0) return arg;
+        var sb = new StringBuilder();
+        sb.Append('"');
+        int bs = 0;
+        foreach (char c in arg) {
+            if (c == '\\') {
+                bs++;
+            } else if (c == '"') {
+                sb.Append('\\', bs * 2 + 1);
+                sb.Append('"');
+                bs = 0;
+            } else {
+                if (bs > 0) {
+                    sb.Append('\\', bs);
+                    bs = 0;
+                }
+                sb.Append(c);
+            }
+        }
+        if (bs > 0) sb.Append('\\', bs * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+
     public static string DevicesJson(List<DeviceInfo> devices) {
         var sb = new StringBuilder();
         sb.Append("[");
@@ -202,14 +242,31 @@ public sealed class HuginnWinMic : IDisposable {
         return sb.ToString();
     }
 
-    private static void EmitErr(string json) {
-        Console.Error.WriteLine(json);
-        Console.Error.Flush();
+    private void EmitErr(string json) {
+        lock (_errLock) {
+            if (_utf8Err == null) {
+                _utf8Err = new StreamWriter(Console.OpenStandardError(), Utf8NoBom) { AutoFlush = true };
+            }
+            _utf8Err.WriteLine(json);
+        }
+    }
+
+    private void EmitOut(string line) {
+        lock (_outLock) {
+            if (_utf8Out == null) {
+                _utf8Out = new StreamWriter(Console.OpenStandardOutput(), Utf8NoBom) { AutoFlush = true };
+            }
+            _utf8Out.WriteLine(line);
+        }
     }
 
     public bool IsRecording { get { return _recording; } }
 
     public string StartCapture(int deviceId) {
+        return StartCapture(deviceId, false);
+    }
+
+    public string StartCapture(int deviceId, bool deferOutput) {
         lock (_stateLock) {
             if (_recording) StopCaptureInternal();
 
@@ -228,7 +285,13 @@ public sealed class HuginnWinMic : IDisposable {
                 cbSize = 0
             };
 
-            _stdout = Console.OpenStandardOutput();
+            if (deferOutput) {
+                _stdout = null;
+                _pcmOutReady = new ManualResetEventSlim(false);
+            } else {
+                _stdout = Console.OpenStandardOutput();
+                _pcmOutReady = new ManualResetEventSlim(true);
+            }
             _readyQueue = new BlockingCollection<int>();
             _callback = OnWaveIn;
 
@@ -295,8 +358,11 @@ public sealed class HuginnWinMic : IDisposable {
     private void WriterLoop() {
         uint hdrSize = (uint)Marshal.SizeOf(typeof(WAVEHDR));
         var q = _readyQueue;
-        var stdout = _stdout;
+        var ready = _pcmOutReady;
         try {
+            if (ready != null) ready.Wait();
+            var stdout = _stdout;
+            if (stdout == null) return;
             foreach (int idx in q.GetConsumingEnumerable()) {
                 IntPtr ptr = _hdrPtrs[idx];
                 var hdr = (WAVEHDR)Marshal.PtrToStructure(ptr, typeof(WAVEHDR));
@@ -310,7 +376,7 @@ public sealed class HuginnWinMic : IDisposable {
                 }
             }
         } catch {
-            // Stdout closed or stopped.
+            // Output stream closed or stopped.
         }
     }
 
@@ -323,12 +389,16 @@ public sealed class HuginnWinMic : IDisposable {
     private void StopCaptureInternal() {
         // Mark stopping so WriterLoop stops re-queuing buffers, then call waveInStop/waveInReset
         // BEFORE closing _readyQueue so WinMM returns the final in-progress partial buffer to
-        // OnWaveIn -> WriterLoop -> stdout before capture tears down.
+        // OnWaveIn -> WriterLoop -> output stream before capture tears down.
         _recording = false;
         if (_hWaveIn != IntPtr.Zero) {
             try { waveInStop(_hWaveIn); } catch { }
             try { waveInReset(_hWaveIn); } catch { }
             Thread.Sleep(60);
+        }
+        var ready = _pcmOutReady;
+        if (ready != null && !ready.IsSet) {
+            try { ready.Set(); } catch { }
         }
         var q = _readyQueue;
         if (q != null) {
@@ -361,6 +431,195 @@ public sealed class HuginnWinMic : IDisposable {
         if (q != null) {
             try { q.Dispose(); } catch { }
             _readyQueue = null;
+        }
+        if (ready != null) {
+            try { ready.Dispose(); } catch { }
+            _pcmOutReady = null;
+        }
+        _stdout = null;
+    }
+
+    private void DictateStart(string payload) {
+        lock (_earLock) {
+            if (_earProc != null && !_earProc.HasExited) {
+                EmitErr("{\"type\":\"error\",\"message\":\"Huginn is already listening\"}");
+                return;
+            }
+        }
+
+        // Tab-separated fields: priority, distro, python, earPath, url, apiKey, save
+        string[] fields = (payload ?? "").Split('\t');
+        string priorityCsv = fields.Length > 0 ? fields[0].Trim() : "";
+        string distro = fields.Length > 1 ? fields[1].Trim() : "";
+        string py = (fields.Length > 2 && fields[2].Trim().Length > 0) ? fields[2].Trim() : "python3";
+        string earPath = fields.Length > 3 ? fields[3].Trim() : "";
+        string url = fields.Length > 4 ? fields[4].Trim() : "";
+        string apiKey = fields.Length > 5 ? fields[5].Trim() : "";
+        string save = fields.Length > 6 ? fields[6].Trim() : "";
+
+        DeviceInfo opened;
+        try {
+            opened = StartCaptureByPriority(priorityCsv, true);
+        } catch (Exception ex) {
+            EmitErr("{\"type\":\"error\",\"message\":\"" + JsonEscape(ex.Message) + "\"}");
+            EmitErr("{\"type\":\"ear_exit\",\"code\":1,\"stderr\":\"" + JsonEscape(ex.Message) + "\"}");
+            return;
+        }
+
+        var args = new List<string>();
+        if (distro.Length > 0) {
+            args.Add("-d");
+            args.Add(distro);
+        }
+        args.Add("--exec");
+
+        var envArgs = new List<string>();
+        if (apiKey.Length > 0) envArgs.Add("HUGINN_API_KEY=" + apiKey);
+        if (url.Length > 0) envArgs.Add("HUGINN_URL=" + url);
+        if (save.Length > 0) envArgs.Add("HUGINN_SAVE=" + save);
+        if (priorityCsv.Length > 0) envArgs.Add("HUGINN_MIC_PRIORITY=" + priorityCsv);
+        if (envArgs.Count > 0) {
+            args.Add("env");
+            args.AddRange(envArgs);
+        }
+
+        args.Add(py);
+        if (earPath.Length > 0) {
+            args.Add(earPath);
+        } else {
+            args.Add("-c");
+            args.Add("import os,sys; os.execvp(sys.executable, [sys.executable, os.path.expanduser('~/.local/share/huginn-voice/bin/huginn-ear.py'), *sys.argv[1:]])");
+        }
+        args.Add("--pcm-stdin");
+        args.Add("--device");
+        args.Add(opened.Name);
+        if (priorityCsv.Length > 0) {
+            args.Add("--priority");
+            args.Add(priorityCsv);
+        }
+
+        var sb = new StringBuilder();
+        for (int i = 0; i < args.Count; i++) {
+            if (i > 0) sb.Append(' ');
+            sb.Append(QuoteWinArg(args[i]));
+        }
+
+        Process proc;
+        try {
+            var psi = new ProcessStartInfo {
+                FileName = "wsl.exe",
+                Arguments = sb.ToString(),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Utf8NoBom,
+                StandardErrorEncoding = Utf8NoBom
+            };
+            psi.EnvironmentVariables["WSL_UTF8"] = "1";
+            proc = Process.Start(psi);
+        } catch (Exception ex) {
+            StopCapture();
+            string msg = "could not start wsl.exe: " + ex.Message;
+            EmitErr("{\"type\":\"error\",\"message\":\"" + JsonEscape(msg) + "\"}");
+            EmitErr("{\"type\":\"ear_exit\",\"code\":1,\"stderr\":\"" + JsonEscape(msg) + "\"}");
+            return;
+        }
+
+        lock (_earLock) {
+            _earProc = proc;
+            _earStopping = false;
+        }
+
+        _stdout = proc.StandardInput.BaseStream;
+        var ready = _pcmOutReady;
+        if (ready != null) ready.Set();
+
+        EmitErr("{\"type\":\"started\",\"id\":" + opened.Id + ",\"name\":\"" + JsonEscape(opened.Name) + "\"}");
+
+        var stderrBuf = new StringBuilder();
+        var stdoutThread = new Thread(() => {
+            try {
+                string outLine;
+                while ((outLine = proc.StandardOutput.ReadLine()) != null) {
+                    if (outLine.Length > 0) EmitOut(outLine);
+                }
+            } catch { }
+        }) { IsBackground = true, Name = "huginn-ear-stdout" };
+
+        var stderrThread = new Thread(() => {
+            try {
+                char[] buf = new char[1024];
+                int n;
+                while ((n = proc.StandardError.Read(buf, 0, buf.Length)) > 0) {
+                    lock (stderrBuf) {
+                        stderrBuf.Append(buf, 0, n);
+                        if (stderrBuf.Length > 2000) stderrBuf.Remove(0, stderrBuf.Length - 2000);
+                    }
+                }
+            } catch { }
+        }) { IsBackground = true, Name = "huginn-ear-stderr" };
+
+        stdoutThread.Start();
+        stderrThread.Start();
+
+        var waiter = new Thread(() => {
+            int code = 0;
+            try {
+                proc.WaitForExit();
+                code = proc.ExitCode;
+            } catch {
+                code = 1;
+            }
+            if (!_earStopping) {
+                StopCapture();
+            }
+            try { stdoutThread.Join(2000); } catch { }
+            try { stderrThread.Join(500); } catch { }
+            string errTail;
+            lock (stderrBuf) { errTail = stderrBuf.ToString().Trim(); }
+            lock (_earLock) {
+                if (_earProc == proc) _earProc = null;
+            }
+            try { proc.Dispose(); } catch { }
+            EmitErr("{\"type\":\"ear_exit\",\"code\":" + code + ",\"stderr\":\"" + JsonEscape(errTail) + "\"}");
+        }) { IsBackground = true, Name = "huginn-ear-wait" };
+        waiter.Start();
+    }
+
+    private void DictateStop() {
+        Process proc;
+        lock (_earLock) {
+            _earStopping = true;
+            proc = _earProc;
+        }
+        StopCapture();
+        EmitErr("{\"type\":\"stopped\"}");
+        if (proc != null) {
+            try { proc.StandardInput.BaseStream.Flush(); } catch { }
+            try { proc.StandardInput.Close(); } catch { }
+            var watchdog = new Thread(() => {
+                try {
+                    if (!proc.WaitForExit(15000)) {
+                        try { proc.Kill(); } catch { }
+                    }
+                } catch { }
+            }) { IsBackground = true, Name = "huginn-ear-watchdog" };
+            watchdog.Start();
+        }
+    }
+
+    private void KillEar() {
+        Process proc;
+        lock (_earLock) {
+            _earStopping = true;
+            proc = _earProc;
+            _earProc = null;
+        }
+        if (proc != null) {
+            try { proc.StandardInput.Close(); } catch { }
+            try { if (!proc.HasExited) proc.Kill(); } catch { }
         }
     }
 
@@ -397,6 +656,11 @@ public sealed class HuginnWinMic : IDisposable {
                 if (cmd.Equals("LIST", StringComparison.OrdinalIgnoreCase)) {
                     lastJson = DevicesJson(ListDevices());
                     EmitErr("{\"type\":\"devices\",\"devices\":" + lastJson + "}");
+                } else if (cmd.Equals("DICTATE_STOP", StringComparison.OrdinalIgnoreCase)) {
+                    DictateStop();
+                } else if (cmd.StartsWith("DICTATE_START", StringComparison.OrdinalIgnoreCase)) {
+                    string payload = cmd.Length > 13 ? cmd.Substring(13).TrimStart(' ') : "";
+                    DictateStart(payload);
                 } else if (cmd.Equals("STOP", StringComparison.OrdinalIgnoreCase)) {
                     StopCapture();
                     EmitErr("{\"type\":\"stopped\"}");
@@ -423,6 +687,7 @@ public sealed class HuginnWinMic : IDisposable {
         } finally {
             done.Set();
             StopCapture();
+            KillEar();
         }
     }
 
@@ -452,6 +717,7 @@ public sealed class HuginnWinMic : IDisposable {
 
     public void Dispose() {
         StopCapture();
+        KillEar();
     }
 }
 '@
