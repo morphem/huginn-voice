@@ -1,0 +1,16 @@
+{
+  "name": "huginn-voice",
+  "version": "0.10.0",
+  "description": "Dictate into the OpenCode Desktop prompt box, transcribed by your own Huginn server.",
+  "private": true,
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "gui",
+    "huginn-win-mic.ps1"
+  ],
+  "scripts": {
+    "test": "bun test"
+  }
+}

@@ -186,7 +186,7 @@ def main(argv=None) -> int:
 
     load_env()
     os.environ.setdefault("HUGINN_SOURCE", "hotkey")
-    os.environ.setdefault("HUGINN_MIC", "RDPSource")          # the Windows microphone under WSLg
+    os.environ.setdefault("HUGINN_MIC", "auto")               # DJI -> Sonos Ace -> Windows default under WSLg
     return serve(args.dir, args.input) if args.serve else dictate(args.dir, args.input)
 
 
